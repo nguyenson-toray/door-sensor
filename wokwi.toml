@@ -1,0 +1,8 @@
+[wokwi]
+version = 1
+firmware = '.pio/build/wokwi/firmware.bin'
+elf = '.pio/build/wokwi/firmware.elf'
+
+[[net.forward]]
+from = "host.wokwi.internal:8000"
+to = "localhost:8000"
