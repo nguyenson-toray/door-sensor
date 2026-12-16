@@ -1,8 +1,7 @@
+# Wokwi for VS Code: simulates the PlatformIO build with diagram.json.
+# In the simulator Wi-Fi is "Wokwi-GUEST" (no password) and ERP on the factory LAN is
+# unreachable: expect the red LED to blink slowly. Use it to check the door LEDs only.
 [wokwi]
 version = 1
-firmware = '.pio/build/wokwi/firmware.bin'
-elf = '.pio/build/wokwi/firmware.elf'
-
-[[net.forward]]
-from = "host.wokwi.internal:8000"
-to = "localhost:8000"
+firmware = ".pio/build/esp32-c6-devkitc-1/firmware.bin"
+elf = ".pio/build/esp32-c6-devkitc-1/firmware.elf"

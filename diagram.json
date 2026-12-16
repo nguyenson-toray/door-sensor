@@ -4,53 +4,28 @@
   "editor": "wokwi",
   "parts": [
     { "type": "board-esp32-c6-devkitc-1", "id": "esp", "top": 0, "left": 0, "attrs": {} },
-    {
-      "type": "wokwi-slide-switch",
-      "id": "door",
-      "top": 215.6,
-      "left": -150.5,
-      "attrs": { "label": "Cam bien cua (trai = dong)" }
-    },
-    {
-      "type": "wokwi-resistor",
-      "id": "r1",
-      "top": 42.35,
-      "left": -153.6,
-      "attrs": { "value": "330" }
-    },
-    {
-      "type": "wokwi-led",
-      "id": "ledClosed",
-      "top": -13.2,
-      "left": -226.6,
-      "attrs": { "color": "green", "label": "Cua dong" }
-    },
-    {
-      "type": "wokwi-resistor",
-      "id": "r2",
-      "top": 157.55,
-      "left": -115.2,
-      "attrs": { "value": "330" }
-    },
-    {
-      "type": "wokwi-led",
-      "id": "ledWifi",
-      "top": 92.4,
-      "left": -197.8,
-      "attrs": { "color": "blue", "label": "Wi-Fi" }
-    }
+    { "type": "wokwi-slide-switch", "id": "door", "top": 215.6, "left": -150.5, "attrs": { "label": "Door sensor (left = closed)" } },
+    { "type": "wokwi-resistor", "id": "r1", "top": 30, "left": 180, "attrs": { "value": "100" } },
+    { "type": "wokwi-led", "id": "ledGreen", "top": -40, "left": 260, "attrs": { "color": "green", "label": "Closed" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 70, "left": 180, "attrs": { "value": "100" } },
+    { "type": "wokwi-led", "id": "ledBlue", "top": -40, "left": 300, "attrs": { "color": "blue", "label": "Open" } },
+    { "type": "wokwi-resistor", "id": "r3", "top": 110, "left": 180, "attrs": { "value": "330" } },
+    { "type": "wokwi-led", "id": "ledRed", "top": -40, "left": 340, "attrs": { "color": "red", "label": "ERP link" } }
   ],
   "connections": [
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
     [ "esp:RX", "$serialMonitor:TX", "", [] ],
-    [ "door:2", "esp:GND.1", "black", [ "v9.6", "h115.3", "v-91.69" ] ],
-    [ "door:1", "esp:2", "green", [ "h105.6", "v-110.89" ] ],
-    [ "esp:4", "r1:2", "orange", [] ],
-    [ "r1:1", "ledClosed:A", "orange", [] ],
-    [ "ledClosed:C", "esp:GND.2", "black", [ "v259.2", "h355.6", "v-120.49" ] ],
-    [ "esp:5", "r2:2", "blue", [] ],
-    [ "r2:1", "ledWifi:A", "blue", [] ],
-    [ "ledWifi:C", "esp:GND.2", "black", [ "v144", "h317.2", "v-110.89" ] ]
+    [ "door:1", "esp:2", "green", [] ],
+    [ "door:2", "esp:GND.1", "black", [] ],
+    [ "esp:18", "r1:1", "green", [] ],
+    [ "r1:2", "ledGreen:A", "green", [] ],
+    [ "ledGreen:C", "esp:GND.2", "black", [] ],
+    [ "esp:19", "r2:1", "blue", [] ],
+    [ "r2:2", "ledBlue:A", "blue", [] ],
+    [ "ledBlue:C", "esp:GND.2", "black", [] ],
+    [ "esp:20", "r3:1", "red", [] ],
+    [ "r3:2", "ledRed:A", "red", [] ],
+    [ "ledRed:C", "esp:GND.2", "black", [] ]
   ],
   "dependencies": {}
 }
