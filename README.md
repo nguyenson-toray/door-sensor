@@ -1,111 +1,367 @@
-# Door sensor ESP32-C6 (fw 2.0.0)
+# Door sensor ESP32-C6
 
-Board ESP32-C6-DevKitC-1-N8 + magnetic contact + 3 LEDs. It posts the door state (open/closed) to ERP.
-It shows up on /door_control as a monitor-only door card, and the Telegram alerts use it.
-Server side and the contract: `customize_erpnext/network/door/sensor.py`, `network/door/README.md` section 13.
+Board Nano ESP32-C6 (Muse Lab V1711, 8 MB flash, DIO mode) + magnetic contact + buzzer
++ up to 3 PIR motion sensors + 3 LEDs. Posts door state (open/closed) and PIR motion to
+TIQN ERP qua HTTPS. Hiển thị trên /door_control dưới dạng monitor-only door card, và
+Telegram alert dùng dữ liệu này.
+
+Board được định danh bằng **MAC address**. `DOOR_ID` trong `secrets.h` chỉ dùng trong giai đoạn
+chuyển tiếp (transition period), server sẽ tự map MAC → door.
+
+Server side: `customize_erpnext/network/door/sensor.py`, `network/door/README.md` section 13.
 
 First door: **Canteen**, `door_id = production_canteen` (16/12/2026).
+
+## Cấu trúc project
+
+```
+door-sensor/
+├── include/
+│   ├── config.h            # Pins, timing, URL, OTA settings
+│   ├── root_ca.h           # ISRG Root X1 + X2 (Let's Encrypt CA)
+│   ├── secrets.example.h   # Template - copy thành secrets.h
+│   └── secrets.h           # (git-ignored) Wi-Fi, API token, door ID
+├── src/
+│   └── main.cpp            # Toàn bộ firmware (2 task: loop + netTask)
+├── platformio.ini          # Build config (pioarduino 61.04.00, Arduino core 4.0.0)
+└── README.md
+```
 
 ## Wiring
 
 | Part | Board pin | Notes |
 |---|---|---|
-| Magnetic contact (2-wire, NC, ~1 m) | **GPIO2** and **GND** | internal pull-up; a 100 nF cap from GPIO2 to GND is recommended against noise |
-| Green LED (door closed, Vf 3.6 V) | **GPIO18** → transistor Q1 | LED from **5 V**, see "LEDs from 5 V" below |
+| Magnetic contact (2-wire, NC, ~1 m) | **GPIO2** và **GND** | internal pull-up; khuyến nghị gắn tụ 100 nF từ GPIO2 đến GND chống nhiễu |
+| Buzzer MH-FMD (active, 3 pin) | **GPIO10** (I/O), **3V3** (VCC), **GND** | active LOW, xem mục "Buzzer" bên dưới |
+| Green LED (door closed, Vf 3.6 V) | **GPIO18** → transistor Q1 | LED cấp nguồn từ **5 V**, xem mục "LEDs from 5 V" bên dưới |
 | Blue LED (door open, Vf 3.6 V) | **GPIO19** → transistor Q2 | |
 | Red LED (ERP link, Vf 3.9 V) | **GPIO20** → transistor Q3 | |
-| UPS mini 5V output | **5V** + **GND** pins (or the USB port) | the adapter feeds the board directly, the 18650 is backup only |
+| PIR slot 1 (Hikvision DS-PDP18-EG2) | **GPIO21** | NC dry contact, xem mục "PIR" bên dưới |
+| PIR slot 2 | **GPIO22** | (tùy chọn, cùng cách đấu) |
+| PIR slot 3 | **GPIO23** | (tùy chọn, cùng cách đấu) |
+| UPS mini 5V output | **5V** + **GND** pins (hoặc cổng USB) | adapter cấp nguồn trực tiếp, 18650 chỉ là backup |
 
-### LEDs from 5 V (16/12/2026: the LEDs need 3.6 / 3.6 / 3.9 V)
+> Số in trên board Nano ESP32-C6 chính là số GPIO. VD: chân ghi "2" = GPIO2.
 
-A GPIO only gives 3.3 V, which is below the LEDs' forward voltage, so they would stay dark or barely glow.
-Each LED is therefore powered from the board's **5V** pin and switched by a small NPN transistor (S8050 / 2N2222 / BC337)
-or a logic-level N-MOSFET (AO3400, 2N7002). This keeps the GPIO logic the same (HIGH = on), so the firmware does not change.
+### LEDs from 5 V (LEDs cần 3.6 / 3.6 / 3.9 V)
+
+GPIO chỉ cho 3.3 V, thấp hơn Vf của LED → LED sẽ tối hoặc rất mờ.
+Mỗi LED được cấp nguồn từ chân **5V** của board, đóng ngắt bởi transistor NPN nhỏ (S8050 / 2N2222 / BC337)
+hoặc N-MOSFET logic level (AO3400, 2N7002). Logic GPIO không đổi (HIGH = sáng).
 
 ```
 5V ── R_led ──►|── LED ── C (Q)            GPIO ── 1 kΩ ── B (Q)        E (Q) ── GND
 ```
 
-| LED | R_led (≈5 mA from 5 V) | Brighter (≈10 mA) |
+| LED | R_led (≈5 mA từ 5 V) | Sáng hơn (≈10 mA) |
 |---|---|---|
 | Green 3.6 V | 270 Ω | 150 Ω |
 | Blue 3.6 V | 270 Ω | 150 Ω |
 | Red 3.9 V | 220 Ω | 110 Ω |
 
-R_led = (5 − Vf − ~0.1 V transistor) / I. The 40 % PWM in `config.h` (`LED_DUTY`) still dims the LEDs.
-At 5 mA, set it to 255 if they are too dim. With a MOSFET, use 100 Ω instead of 1 kΩ on the gate and add 100 kΩ from gate to GND.
-Check the forward voltage with the multimeter's diode test first: if it is really ~3.0–3.2 V (3.6 V may be the
-datasheet maximum), the LEDs could run straight from the GPIO with 33–47 Ω, but they would be dim and vary from one LED to the next.
-The transistor is the reliable choice.
+R_led = (5 − Vf − ~0.1 V transistor) / I. PWM 40% trong `config.h` (`LED_DUTY`) vẫn dim LED.
+Ở 5 mA, đặt 255 nếu quá mờ. Với MOSFET: dùng 100 Ω thay 1 kΩ trên gate, thêm 100 kΩ từ gate xuống GND.
 
-Do not use GPIO 4/5/8/9/15 (strapping pins; GPIO8 = on-board RGB LED), 12/13 (USB) or 16/17 (UART).
-The magnet sits on the door leaf and the contact on the frame. NC contact: the circuit is closed while the
-door is closed, so GPIO2 reads LOW = closed. A cut wire reads "open", which fails to the safe side.
+Không dùng GPIO 4/5/8/9/15 (strapping; GPIO8 = on-board RGB LED), 12/13 (USB), 16/17 (UART).
+
+### Buzzer MH-FMD
+
+Module buzzer active 3 chân (VCC / GND / I/O), kích mức **thấp** (LOW = kêu), có sẵn transistor PNP trên module.
+
+- I/O → **GPIO10** trực tiếp (không cần điện trở).
+- VCC → **3V3** của board. **Không dùng 5V**: PNP trên module cấp 5V thì GPIO mức cao 3.3V không tắt được → kêu liên tục.
+- GND → GND board.
+
+Firmware dùng IDF gpio API (`gpio_set_level(HIGH)` trước `gpio_set_direction(OUTPUT)`) để tránh beep khi khởi động.
+Nếu vẫn bíp rất ngắn lúc reset: thêm điện trở 10 kΩ kéo I/O lên 3V3 (chấp nhận được).
+
+### PIR Hikvision DS-PDP18-EG2
+
+Cảm biến hồng ngoại phát hiện chuyển động, nguồn **12V riêng** (không lấy từ board), GND chung.
+
+```
+3V3 ── 10kΩ ──┬── 1kΩ ── ALARM (PIR) ── GND (chung)
+              │
+              ├── 100nF ── GND (sát board, chống nhiễu dây dài)
+              │
+              └── GPIOxx (21/22/23)
+```
+
+- Jumper EOL trên PIR = không điện trở → ALARM là tiếp điểm khô NC (thường đóng).
+- NC: yên = LOW (mạch kín), chuyển động = HIGH (mạch hở). Đứt dây = "chuyển động" (an toàn).
+- Nếu PIR dùng tiếp điểm NO: đổi `PIR_LEVEL_MOTION` trong `config.h` sang `LOW`.
+- Đo lại bằng đồng hồ khi lắp để xác nhận NC/NO.
+- Mỗi board tối đa 3 khe PIR (slot 1/2/3). Server bật/tắt từng khe qua field `pirs` trong response.
+  Khe không bật thì firmware không đọc (pull-up giữ HIGH, không ảnh hưởng).
+
+### On-board RGB LED (GPIO8)
+
+Board có sẵn LED RGB trên chân GPIO8. Firmware tự động mirror trạng thái:
+- **Xanh lá** = door closed, **Xanh dương** = door open, **Đỏ** = lỗi ERP (giống LED rời)
+- **Tím** = đang OTA update
+- Độ sáng: `ONBOARD_RGB_DIM` trong `config.h` (mặc định 20/255)
+
+LED RGB và LED rời chạy song song, không ảnh hưởng firmware hay phần cứng.
 
 ## LEDs
 
-| LED | Pattern | Meaning |
+| LED | Pattern | Ý nghĩa |
 |---|---|---|
-| Green | steady | door closed |
-| Blue | steady | door open |
-| Red | off | ERP received the last report: all good |
-| Red | fast blink (5/s) | no Wi-Fi |
-| Red | slow blink (1/s) | Wi-Fi OK but ERP does not answer (network / HTTPS / server): retrying every 5 s |
-| Red | double blink, 2 s pause | ERP refuses: wrong token (401/403), or the sensor is not enabled in ERP |
-| Red | steady | starting up |
-| All three | one after another, once | power-on lamp test |
+| Green | sáng liên tục | door closed |
+| Blue | sáng liên tục | door open |
+| Red | tắt | ERP nhận report OK |
+| Red | nhấp nháy nhanh (5/s) | không có Wi-Fi |
+| Red | nhấp nháy chậm (1/s) | Wi-Fi OK nhưng ERP không phản hồi (mạng / HTTPS / server), retry mỗi 5 s |
+| Red | nháy đôi, nghỉ 2 s | ERP từ chối: sai token (401/403), hoặc sensor chưa Enabled trong ERP |
+| Red | sáng liên tục | đang khởi động |
+| Cả 3 | lần lượt, 1 lần | lamp test khi bật nguồn |
+| RGB on-board | tím | đang tải OTA firmware |
 
-The door LEDs follow the local contact, also when the network is down. All LEDs off means no power, or the board hangs.
+Door LEDs theo contact cục bộ, kể cả khi mất mạng. Tất cả LED tắt = mất nguồn hoặc board treo.
 
-## Build and flash (VS Code + PlatformIO)
+## Build và flash qua USB (VS Code + PlatformIO)
 
-1. Install VS Code and the **PlatformIO IDE** extension. Open this folder (`door_sensor_esp32c6`).
-2. Copy `include/secrets.example.h` to `include/secrets.h` and fill in the Wi-Fi SSID and password, `API_TOKEN` and `DOOR_ID`.
-   `secrets.h` is git-ignored: never commit it or send it anywhere.
-   - `API_TOKEN`: ERP > User `esp32_door@tiqn.com.vn` > Settings > API Access > **Generate Keys** (this makes the
-     old secret stop working, which is intended: fw 1.0.0 printed it on Serial). Enter it as `api_key:api_secret`.
-   - `DOOR_ID`: use `TEST-C6` on the bench and `production_canteen` at the door.
-3. The first build downloads the pioarduino platform (~1 GB, a few minutes).
-4. Plug the board into the port marked **UART**, then click PlatformIO **Upload** and **Monitor** (115200).
-   If the board only shows up on the **USB** port, add `-DARDUINO_USB_CDC_ON_BOOT=1` to `build_flags` to see Serial there.
+### Yêu cầu
 
-Serial shows `[door] OPEN/CLOSED`, `[wifi] connected <ip> rssi=..`, `[http] change open age=..ms -> 200`.
-The token is never printed.
+- VS Code + extension **PlatformIO IDE**
+- Cáp USB-C nối vào cổng **UART** trên board (không phải cổng USB)
 
-## Bench test (before mounting)
+### Các bước
 
-1. `DOOR_ID "TEST-C6"`, flash, power on: you should see the lamp test, then red steady, then red off.
-   ERP adds `TEST-C6` as a **disabled** Door Sensor, so the red LED double-blinks. That is expected.
-   Tick Enabled on it (and type a Location): within 60 s the red LED goes off.
-2. Move the magnet: green and blue swap at once. On /door_control the TEST-C6 card follows within ~15 s.
-   If closed and open are swapped, change `SENSOR_LEVEL_OPEN` in `include/config.h`.
-3. Turn off the Wi-Fi or unplug the network: red blinks fast, the door LEDs keep working. Open and close the door
-   a few times, then restore the network. Every change appears in the log with its real time (queued, up to 32).
-4. Pull the adapter plug: the UPS keeps the board on (red stays off).
-5. Set `DOOR_ID "production_canteen"`, flash, mount. Delete (or disable) the `TEST-C6` Door Sensor in ERP.
+1. Mở folder `door-sensor` trong VS Code.
+2. Copy `include/secrets.example.h` thành `include/secrets.h`, điền thông tin:
+   - `WIFI_SSID` / `WIFI_PASSWORD`: Wi-Fi 2.4 GHz tại nơi lắp
+   - `API_TOKEN`: ERP > User `esp32_door@tiqn.com.vn` > Settings > API Access > **Generate Keys**. Nhập dạng `api_key:api_secret`
+   - `DOOR_ID`: không cần (board tự định danh bằng MAC). Chỉ define nếu cần map vào door cũ (transition period)
+   - **`secrets.h` nằm trong .gitignore: không commit, không gửi qua chat/ticket**
+3. Lần build đầu tiên PlatformIO tải pioarduino platform (~1 GB, vài phút).
+4. Click PlatformIO **Upload** (hoặc `pio run -t upload -e usb`).
+5. Click **Monitor** (hoặc `pio device monitor`) để xem Serial 115200.
 
-## Wokwi (simulation)
+### Đổi board mới / đổi door
 
-`diagram.json` + `wokwi.toml` = the same wiring for the **Wokwi for VS Code** extension (build first, then
-"Wokwi: Start Simulator"). On wokwi.com you can paste `diagram.json` into the project. In the simulator Wi-Fi
-is `Wokwi-GUEST` and ERP on the factory LAN cannot be reached, so the red LED blinks slowly. Use the
-simulator to check the door LEDs only, and test sending on the real board inside the factory Wi-Fi.
+Board tự định danh bằng MAC — không cần sửa firmware khi đổi board hay lắp thêm cửa mới.
+`secrets.h` chỉ chứa Wi-Fi + API_TOKEN, dùng chung cho mọi board (cùng user `esp32_door`).
+Board mới cắm vào → ERP tự tạo Door Sensor (disabled) → admin nhập Location + bật.
+
+## Build file .bin (cho OTA hoặc lưu trữ)
+
+```bash
+# Build firmware
+pio run -e usb
+
+# File output:
+#   .pio/build/usb/firmware.bin          ← file này dùng cho OTA
+#   .pio/build/usb/firmware.factory.bin  ← full image (bootloader + partitions + app)
+```
+
+File `firmware.bin` (~1.2 MB) là file upload lên ERP server cho OTA.
+File `firmware.factory.bin` (~1.3 MB) chỉ dùng khi flash lần đầu qua USB.
+
+### Tính MD5 cho OTA
+
+```bash
+# Linux/Mac
+md5sum .pio/build/usb/firmware.bin
+
+# Windows (PowerShell)
+Get-FileHash .pio/build/usb/firmware.bin -Algorithm MD5
+
+# Windows (Git Bash / MSYS2)
+md5sum .pio/build/usb/firmware.bin
+```
+
+Server ERP cần `md5` và `size` (bytes) của `firmware.bin` khi tạo OTA record.
+
+## OTA (Over-The-Air update)
+
+Firmware hỗ trợ OTA qua ERP server. Board **không cần tháo** khi cập nhật firmware mới.
+
+### Cách hoạt động
+
+1. Board gửi heartbeat mỗi 60 s. ERP server kiểm tra có firmware mới không.
+2. Nếu có, ERP trả thêm field `ota` trong response:
+   ```json
+   {
+     "ok": true,
+     "ota": {
+       "version": "2.1.0",
+       "url": "https://erp.tiqn.com.vn:8888/api/method/customize_erpnext.network.door.sensor.firmware",
+       "size": 1243725,
+       "md5": "a1b2c3d4e5f6..."
+     }
+   }
+   ```
+3. Board tải firmware từ URL (có gửi header `Authorization: token ...`, giống khi report).
+4. Flash vào OTA partition, reboot.
+5. Firmware mới chạy, gửi report. Chỉ khi nhận được `ok:true` từ ERP thì mới xác nhận firmware hợp lệ
+   (`esp_ota_mark_app_valid_cancel_rollback()`).
+6. Nếu firmware mới không nhận được `ok:true` trong 30 phút → reboot → bootloader tự rollback về firmware cũ.
+
+### Bảo vệ rollback (NVS)
+
+- Trước khi flash: board lưu version đang tải vào NVS key `pending`.
+- Sau boot firmware mới + nhận `ok:true`: xóa `pending` → xác nhận thành công.
+- Nếu rollback xảy ra (firmware cũ boot lại): phát hiện `pending != FW_VERSION`, lưu vào key `skip` → **bỏ qua version đó vĩnh viễn**, không thử lại.
+- Nếu tải firmware lỗi (HTTP fail, flash fail, MD5 sai): chờ **30 phút** mới thử lại (cooldown).
+
+### Quy trình đẩy OTA lên server
+
+1. Sửa `FW_VERSION` trong `include/config.h` (ví dụ: `"2.1.0"`)
+2. Build: `pio run -e usb`
+3. Lấy file `.pio/build/usb/firmware.bin`, tính MD5 và size
+4. Upload file lên ERP và tạo OTA record với version, URL, size, md5
+5. Board sẽ tự phát hiện trong vòng 60 s (heartbeat tiếp theo) và bắt đầu tải
+
+### LED khi OTA
+
+- RGB on-board chuyển **tím** (purple) trong suốt quá trình tải + flash
+- Các LED rời (green/blue/red) tắt hết
+- Sau khi flash xong → board reboot → lamp test → hoạt động bình thường
+
+### Dual OTA partition
+
+Board dùng partition table `default_8MB.csv` với 2 app partition (app0 + app1).
+Firmware mới được flash vào partition trống, firmware cũ vẫn còn nguyên.
+Nếu rollback → bootloader quay lại partition cũ, không mất firmware.
+
+## Bench test (trước khi lắp đặt)
+
+1. Điền `secrets.h` (Wi-Fi, API_TOKEN), flash, bật nguồn.
+   - Lamp test (3 LED lần lượt) → buzzer test beep ngắn → red steady → red tắt.
+   - ERP tự thêm Door Sensor mới (tên từ MAC, vd `c6-db7714`) ở trạng thái **disabled** → red nháy đôi. Bình thường.
+   - Vào ERP tick **Enabled** (và nhập Location): trong 60 s red LED tắt.
+2. **Door**: di chuyển nam châm: green và blue đổi ngay. Trên /door_control card cập nhật trong ~15 s.
+   Nếu đảo ngược (đóng thành mở), sửa `SENSOR_LEVEL_OPEN` trong `config.h`.
+3. **Buzzer**: trong ERP Door Settings, đặt giờ làm sao cho hiện tại là "ngoài giờ". Chờ heartbeat
+   → Serial hiện `[alarm] armed`. Mở cửa (hoặc rút nam châm) → buzzer kêu. Đóng cửa → buzzer tắt.
+4. **PIR**: trong ERP Door Settings, bật slot 1 (`pirs:[1]`). Chờ heartbeat → Serial hiện `[pir] slot 1 enabled`.
+   - Chưa có PIR thật: rút/cắm dây nối GPIO21 ↔ GND để giả lập motion/quiet.
+   - Có PIR: vẫy tay trước PIR → Serial `[pir] slot 1 motion`. Đứng yên 10 s → `[pir] slot 1 quiet`.
+   - Nếu `alarm` armed + `pir_buzzer` true: PIR motion cũng kích buzzer (kêu 30 s sau motion cuối).
+5. **Mạng**: tắt Wi-Fi hoặc rút mạng: red blink nhanh, door LEDs vẫn hoạt động. Mở/đóng cửa vài lần,
+   rồi nối lại mạng. Mọi thay đổi xuất hiện trong log với thời gian thực (queued, tối đa 32 event).
+6. **UPS**: rút adapter: UPS giữ board hoạt động (red vẫn tắt).
+7. Lắp board vào vị trí thật. Vào ERP nhập Location cho Door Sensor.
+
+## Serial log
+
+Serial 115200, format:
+
+```
+[sys] door sensor fw 1.0.0, MAC AC:EB:E6:DB:77:14
+[door] at boot: CLOSED
+[wifi] connected 10.0.1.81 rssi=-45
+[http] boot closed age=1523ms -> 200
+[ota] firmware validated (rollback cancelled)
+[sys] server door_id: production_canteen
+[alarm] armed (outside working hours)
+[pir] slot 1 enabled
+[door] OPEN
+[http] change open age=52ms -> 200
+[pir] slot 1 motion
+[http] motion open age=0ms -> 200
+[pir] slot 1 quiet
+[http] heartbeat closed age=0ms -> 200
+[sys] heap free=245000 min=230000
+```
+
+Các prefix:
+- `[sys]` — khởi động, reboot, door_id từ server, heap monitoring
+- `[door]` — thay đổi trạng thái cửa
+- `[wifi]` — kết nối / mất Wi-Fi
+- `[http]` — gửi report, mã HTTP response
+- `[ota]` — OTA update (tải, flash, rollback, skip, cooldown)
+- `[alarm]` — armed/disarmed, timeout
+- `[pir]` — slot enabled/disabled, motion/quiet
 
 ## Behaviour
 
-- Debounce 50 ms. Each change is queued with its time. After boot, the queued changes go out oldest first,
-  each with its own `age_ms`, so ERP dates them correctly after an outage. A change leaves the queue only after
-  ERP answers. When the queue is full (32), the oldest change is dropped.
-- `boot` is sent once with the state read at power-on. `heartbeat` is sent every 60 s, skipped if anything was sent in the last 60 s.
-  ERP shows the door offline after 5 min of silence.
-- HTTPS to `erp.tiqn.com.vn:8888`, checked against ISRG Root X1 + X2 (`include/root_ca.h`), with keep-alive.
-  This needs the factory DNS (`erp.tiqn.com.vn` → `10.0.1.20`).
-- Wi-Fi: 2.4 GHz only (C6), no modem sleep (mains powered). If it stays down for 60 s, the board restarts Wi-Fi.
-- Watchdog 60 s. If nothing is delivered for 30 min, the board reboots. A refusal from ERP (red double blink)
-  does not trigger a reboot.
+- **Debounce 50 ms**. Mỗi thay đổi được queue với thời gian. Sau boot, queue đi ra từ cũ đến mới,
+  mỗi event có `age_ms` riêng → ERP date đúng sau outage. Event chỉ xóa khỏi queue khi ERP trả 200.
+  Queue đầy (32) → drop event cũ nhất.
+- `boot` gửi 1 lần với state khi bật nguồn. `heartbeat` mỗi 60 s, bỏ qua nếu vừa gửi gì đó.
+  ERP đánh dấu door offline sau 5 phút im lặng.
+- **MAC identification**: board gửi `mac` (AA:BB:CC:DD:EE:FF) trong mọi report. Server tự map MAC → door.
+  Board mới: ERP tự thêm Door Sensor tắt tên `c6-ddeeff`, admin nhập Location + bật.
+- **HTTPS** đến `erp.tiqn.com.vn:8888`, verify cert ISRG Root X1 + X2 (`include/root_ca.h`), keep-alive.
+  Cần DNS nhà máy (`erp.tiqn.com.vn` → `10.0.1.20`).
+- **Wi-Fi**: chỉ 2.4 GHz (C6), không modem sleep (cắm điện). Mất Wi-Fi 60 s → restart Wi-Fi.
+- **Watchdog 60 s**. Không gửi được gì trong 30 phút → reboot. ERP từ chối (red nháy đôi) không trigger reboot.
+- **Heap monitoring**: in `ESP.getFreeHeap()` + `ESP.getMinFreeHeap()` mỗi ~10 phút qua Serial.
+
+### Alarm (buzzer ngoài giờ làm)
+
+Server trả `"alarm": true/false` trong response heartbeat và change:
+- `true` = ngoài giờ làm (theo Door Settings trên ERP; Chủ nhật + ngày lễ cả ngày, trừ khi có tăng ca).
+- Buzzer kêu khi `alarm = true` **VÀ** (cửa mở **HOẶC** PIR phát hiện chuyển động trong 30 s gần nhất).
+- Khi buzzer đang kêu: heartbeat tăng lên mỗi 10 s (thay vì 60 s) để nhận lệnh mute sớm.
+- Mute: người dùng tắt buzzer từ /door_control → server trả `alarm: false` trong thời gian mute.
+- Timeout: không nhận `alarm` từ server trong 5 phút → tự tắt buzzer (không kêu mãi vì giá trị cũ).
+- Pattern: beep 500 ms on / 500 ms off.
+
+### PIR (phát hiện chuyển động)
+
+Server bật/tắt từng khe PIR qua field `pirs` (array slot numbers) trong response. Chưa nhận `pirs` = không đọc PIR nào.
+
+**Lọc trạng thái (asymmetric debounce)**:
+- Yên → chuyển động: chân giữ mức ≥ **200 ms** → trigger ngay. Gửi event `motion` với `pir_slot`.
+- Chuyển động → yên: chân giữ mức yên liên tục ≥ **10 s** → mới tính là yên. Gửi 1 heartbeat ngay (với `pir:{}` showing false). Người đi lại làm PIR nháy liên tục → vẫn là 1 lần "chuyển động" dài.
+- Giữa 2 lần gửi do PIR: cách nhau ≥ **5 s**. Trong lúc chờ, chỉ gửi trạng thái mới nhất (không xếp hàng).
+
+**Heartbeat `pir:{}`**: mọi heartbeat luôn gửi trạng thái PIR thực tế (true/false) của các khe đang bật. Giá trị 30 s linger chỉ dùng cho buzzer, không ảnh hưởng status gửi lên server.
+
+**`pir_buzzer`**: server trả `true/false` — có cho buzzer kêu khi PIR phát hiện chuyển động hay không (cấu hình trong Door Settings).
+
+## Lỗi thường gặp
+
+### Flash không được / board không nhận
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+|---|---|---|
+| Không tìm thấy COM port | Cáp USB chỉ sạc, không có data | Đổi cáp USB-C có data. Thử cắm cổng USB khác |
+| Upload failed: could not open port | Cổng COM sai hoặc đang bị Monitor giữ | Tắt Monitor, kiểm tra `upload_port` trong `platformio.ini` (mặc định COM4) |
+| Upload failed, board reset liên tục | Board bị kẹt | Giữ nút BOOT, nhấn RESET, thả BOOT, rồi upload |
+| `assert failed: __esp_sys_init_fn_init_flash` (crash khi boot) | Flash mode sai (QIO thay vì DIO) | Kiểm tra `board_build.flash_mode = dio` trong `platformio.ini`. Flash erase toàn bộ: `pio run -t erase -e usb` rồi upload lại |
+
+### Wi-Fi / mạng
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+|---|---|---|
+| Red blink nhanh liên tục | Sai SSID/password hoặc Wi-Fi 5 GHz only | Kiểm tra `secrets.h`. ESP32-C6 chỉ hỗ trợ 2.4 GHz |
+| Red blink chậm (Wi-Fi OK nhưng ERP lỗi) | ERP server down, sai URL, cert hết hạn, DNS không resolve | Ping `erp.tiqn.com.vn` từ cùng mạng. Kiểm tra `REPORT_URL` trong `config.h`. Nếu cert ISRG hết hạn → update `root_ca.h` |
+| Red nháy đôi | Token sai hoặc sensor disabled | Kiểm tra `API_TOKEN` trong `secrets.h`. Vào ERP kiểm tra Door Sensor có Enabled không |
+| MAC hiện 00:00:00:00:00:00 | `WiFi.macAddress()` gọi trước `WiFi.mode()` | Đã fix trong firmware (gọi `WiFi.mode(WIFI_STA)` trước) |
+
+### OTA
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+|---|---|---|
+| OTA không bắt đầu | Board chưa nhận heartbeat, hoặc `FW_VERSION` chưa đổi | Chờ tối đa 60 s. Kiểm tra ERP trả field `ota` trong heartbeat response. Version trong OTA record phải khác `FW_VERSION` hiện tại |
+| `[ota] download HTTP 401` | Server không chấp nhận token cho endpoint firmware | Kiểm tra user `esp32_door` có quyền truy cập API firmware |
+| `[ota] download HTTP 404` | URL firmware sai hoặc file chưa upload | Kiểm tra URL trong OTA record trên ERP |
+| `[ota] verify failed` | MD5 không khớp hoặc file bị corrupt | Build lại, tính lại MD5, upload lại lên ERP |
+| `[ota] X.Y.Z skipped (rollback)` | Version đó đã rollback trước đó, board bỏ qua vĩnh viễn | Sửa bug, build với version mới (ví dụ X.Y.Z+1), tạo OTA record mới |
+| `[ota] in cooldown, N min left` | Lần tải trước thất bại, đang chờ 30 phút | Chờ hết cooldown, hoặc reboot board (reset cooldown RAM) |
+| Firmware mới boot nhưng rollback | Firmware mới không nhận `ok:true` trong 30 phút | Kiểm tra log Serial. Có thể lỗi HTTPS, token, hoặc `DOOR_ID` sai trong firmware mới |
+
+### PlatformIO
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+|---|---|---|
+| `penv has invalid, current interpreter is 3.12` | Python environment hỏng | Xóa folder `.platformio/penv/`, restart VS Code, PlatformIO tự tạo lại |
+| Build lỗi `secrets.h not found` | Chưa tạo secrets.h | Copy `secrets.example.h` thành `secrets.h` và điền thông tin |
+| Build lần đầu rất lâu | Tải platform + toolchain ~1 GB | Bình thường, chờ. Lần sau build nhanh (~20 s) |
+
+## Wokwi (simulation)
+
+`diagram.json` + `wokwi.toml` = cùng wiring cho extension **Wokwi for VS Code** (build trước, rồi
+"Wokwi: Start Simulator"). Trên wokwi.com có thể paste `diagram.json`. Trong simulator Wi-Fi
+là `Wokwi-GUEST` và ERP trên LAN nhà máy không tới được → red LED blink chậm. Chỉ dùng
+simulator để kiểm tra door LEDs, test gửi report trên board thật trong Wi-Fi nhà máy.
 
 ## Phase 2 (later): mains lost / low battery
 
-Reserved pins: GPIO0 = adapter present (10k/20k divider from the adapter 5 V, **before** the UPS) and
-GPIO1 = cell voltage (100k/100k divider). The board would send `power` / `battery_mv`. ERP ignores unknown
-fields today, so this does not break anything.
+Reserved pins: GPIO0 = adapter present (10k/20k divider từ adapter 5 V, **trước** UPS) và
+GPIO1 = cell voltage (100k/100k divider). Board sẽ gửi `power` / `battery_mv`. ERP bỏ qua
+unknown fields nên không ảnh hưởng gì.

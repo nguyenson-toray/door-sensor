@@ -53,6 +53,128 @@ Xanh lá sáng liền = cửa đóng · xanh dương sáng liền = cửa mở (
 
 Khi bật nguồn, 3 đèn sáng lần lượt 1 vòng.
 
+## OTA qua HTTP (server làm xong 16/12/2026, khác spec đề xuất ở 2 điểm)
+
+Heartbeat (chỉ heartbeat; boot/change không bao giờ có) có thể trả thêm:
+
+```
+→ 200 {"message":{"ok":true,"changed":false,
+        "ota":{"version":"1.0.2",
+               "url":"https://erp.tiqn.com.vn:8888/api/method/customize_erpnext.network.door.sensor.firmware?version=1.0.2",
+               "size":1234567,"md5":"<32 hex>"}}}
+```
+
+Không có `ota` ⇒ không cập nhật. Server offer khi `fw` **khác** target (hạ cấp cũng được), sensor đang Enabled.
+
+1. **URL không phải `/files/...`** — file `.bin` chứa mật khẩu Wi-Fi + API token, mà `/files/` là public, không cần
+   đăng nhập. Tải bằng **GET kèm header `Authorization: token <api_key>:<api_secret>`** y như POST report
+   (core 3.x: `httpUpdate.update(client, url, "", cb)` với `cb(HTTPClient *h)` gọi
+   `h->addHeader("Authorization", "token " API_TOKEN)`; hoặc tự tải bằng `HTTPClient` + `Update`).
+   Cùng cert ⇒ cùng `root_ca.h`.
+   - 200: body = `.bin`, có `Content-Length` và `x-MD5` (HTTPUpdate tự kiểm; nếu tự viết thì `Update.setMD5(md5)`).
+   - 403: sai token. 404: version không còn là target (admin vừa đổi) ⇒ bỏ qua, chờ heartbeat sau.
+   - Kiểm thêm `size` ≤ dung lượng phân vùng OTA và `md5` trong JSON trùng `x-MD5`.
+2. **Chống vòng lặp rollback** — nếu bản mới không chạy được, board quay về bản cũ, gửi `fw` cũ, server lại offer
+   ⇒ nạp lại mỗi 60 s mãi. Firmware phải:
+   - bật rollback (`esp_ota_mark_app_valid_cancel_rollback()` chỉ gọi sau report đầu tiên nhận **200 ok:true**);
+   - khi phát hiện vừa rollback (hoặc tải/kiểm md5 lỗi N lần) ⇒ lưu version đó vào NVS, **bỏ qua** mọi offer cùng
+     version; offer version khác thì thử lại;
+   - lỗi tải/mạng: chờ ≥ 1 giờ mới thử lại cùng version (không thử mỗi heartbeat).
+3. Trong lúc tải: giữ watchdog, không chặn đọc cảm biến quá lâu; sau khi nạp xong gửi report trạng thái hiện tại
+   ngay khi boot (event `boot`, `fw` mới).
+4. `FW_VERSION` dạng `x.y.z`; admin nhập đúng chuỗi đó ở Door Settings → tab Firmware (OTA).
+
+Quy trình admin: build → Desk **Door Settings** → tab **Firmware (OTA)** → Firmware File: upload `.pio/build/<env>/firmware.bin`, tick
+**Private** (Save chặn file Public) → Target Firmware Version = `FW_VERSION` → Save. Xoá target = tắt OTA.
+
+## Buzzer: field `alarm` (server làm xong 17/12/2026)
+
+Mọi **heartbeat** và **change** của sensor đang Enabled trả thêm `"alarm": true|false` (cùng một hàm tính); boot và
+sensor tắt thì không có. Khi buzzer đang kêu, board gửi heartbeat mỗi 10 s để nhận lệnh mute sớm: server không chặn /
+không giới hạn tần suất, `last_seen` và `ota` vẫn như thường. Server đã làm 17/12/2026.
+
+```
+→ 200 {"message":{"ok":true,"changed":false,"alarm":true[,"ota":{...}]}}
+```
+
+- `true` = ngoài giờ làm (giờ ở Door Settings; **Chủ nhật + ngày lễ cả ngày**, theo Holiday List, trừ khi hôm đó có
+  nhân viên chấm công = tăng ca ⇒ tính như ngày thường). Thứ 7 là ngày làm.
+- Board giữ giá trị alarm của heartbeat gần nhất; kêu khi cửa mở và alarm = true; tắt khi cửa đóng hoặc alarm = false.
+- Không có field `alarm` (server cũ / heartbeat lỗi): giữ giá trị cũ hay tắt là lựa chọn firmware — đề xuất: mất server
+  > 5 phút thì tắt (không kêu mãi vì một giá trị cũ).
+- Người dùng tắt được buzzer của 1 board / tất cả từ `/door_control` (30 phút … tới đầu giờ làm; chỉ ngoài giờ làm và khi
+  Door Settings bật Allow Muting Buzzers): server trả `alarm: false` trong thời gian đó. Board không cần làm gì thêm.
+
+## Firmware 1.1: 1 firmware cho mọi board — MAC + bảng chân chuẩn + PIR (server làm xong 17/12/2026)
+
+### Bảng chân CHUẨN (mọi board giống nhau; ERP không cấu hình chân, chỉ bật/tắt khe PIR)
+
+| GPIO | Chức năng | Ghi chú |
+|---|---|---|
+| 2 | Cảm biến từ cửa | như hiện tại, `INPUT_PULLUP` |
+| 18 / 19 / 20 | LED xanh lá / xanh dương / đỏ | như hiện tại, qua transistor 5 V |
+| 10 | Buzzer MH-FMD | xem dưới |
+| 21 / 22 / 23 | PIR khe 1 / 2 / 3 (ngõ ALARM) | xem dưới |
+| 0 / 1 | Để dành GĐ2: áp pin 18650 (ADC, cầu chia) / mất điện lưới | không dùng lúc này |
+| 3 / 6 / 7 / 11 | Để dành (cửa thứ 2, cảm biến khác) | không dùng lúc này |
+| 4 5 8 9 15 · 12 13 · 16 17 | KHÔNG dùng | strapping / LED RGB / BOOT · USB · UART0 |
+
+Server giữ cùng bảng (`sensor.BOARD_PINS`, `sensor.PIR_GPIO`). Đổi bảng = sửa cả hai.
+
+Board thật: **MuseLab nanoESP32-C6** (ESP32-C6-WROOM-1; https://github.com/wuxx/nanoESP32-C6). Header trên
+`5V 13 12 11 10 8 1 0 7 6 5 4 RST 3V3 GND`, header dưới `5V GND 9 18 19 20 21 22 23 15 RX TX 3 2 GND` ⇒ mọi chân của
+bảng chuẩn đều ra header. Trên board: LED RGB WS2812 (thường GPIO8), BOOT = GPIO9, RX/TX = GPIO17/16 → CH343,
+USB-C "ESP32C6" = USB gốc GPIO12/13. Chỉ 1 chân 3V3. Flash N4 (4 MB) hay N8 (8 MB): kiểm khớp partitions.
+
+### Buzzer MH-FMD (active, 3 chân VCC / GND / I/O, kích mức THẤP, có sẵn transistor PNP trên module)
+- I/O → GPIO10 trực tiếp. 🔴 VCC module lấy **3V3** của board, KHÔNG lấy 5 V (PNP cấp 5 V thì GPIO mức cao 3,3 V
+  không tắt được ⇒ kêu liên tục).
+- `#define BUZZER_ON_LEVEL LOW`; `digitalWrite(PIN_BUZZER, HIGH)` TRƯỚC `pinMode(OUTPUT)` để không kêu lúc khởi
+  động / sau OTA. Lúc reset GPIO thả nổi có thể "bíp" rất ngắn: chấp nhận, hoặc 10 kΩ kéo I/O lên 3V3.
+
+### PIR Hikvision DS-PDP18-EG2 (manual: network/door/UD13284B-E_…pdf)
+- Nguồn 12 V riêng (user tự lắp), GND chung với board.
+- Jumper EOL = không điện trở ⇒ ALARM là tiếp điểm khô; hầu hết thường đóng (NC), hở khi có chuyển động. Đo lại
+  bằng đồng hồ khi lắp; nếu NO thì đảo mức trong firmware (`PIR_LEVEL_MOTION`). Bỏ qua TAMPER (user 17/12).
+- Đấu: GPIO ↔ 1 kΩ nối tiếp ↔ tiếp điểm ALARM ↔ GND; pull-up ngoài 10 kΩ lên 3V3 + tụ 100 nF xuống GND sát board
+  (dây dài, chống nhiễu). NC: yên = LOW, chuyển động = HIGH (đứt dây = "chuyển động", an toàn).
+- Chỉ đọc khe server trả trong `pirs`; khe khác để INPUT, không đọc (khe trống có pull-up luôn đọc HIGH).
+- Lọc trạng thái mỗi khe (user 17/12, chống báo on/off liên tục):
+  - yên → chuyển động: chân giữ mức chuyển động ≥ 200 ms (chống dội) ⇒ chuyển động NGAY.
+  - chuyển động → yên: chân giữ mức yên liên tục **≥ 10 s** (`PIR_OFF_DELAY_MS`) ⇒ mới tính là yên. Người đi lại
+    làm PIR nháy liên tục thì vẫn là 1 lần "chuyển động" dài.
+- Gửi khi trạng thái ĐÃ LỌC đổi: yên → chuyển động = event `motion`; chuyển động → yên = 1 heartbeat (có `pir`).
+  Giữa 2 lần gửi do PIR cách nhau ≥ 5 s (`PIR_MIN_GAP_MS`); trong lúc chờ thì chỉ gửi trạng thái MỚI NHẤT khi hết
+  5 s (không xếp hàng từng lần). Server tự giới hạn sự kiện ≤ 1 / khe / 50 s và Telegram 1 tin / đợt ⇒ board
+  không cần giới hạn 1 lần / phút nữa (bỏ, để trang luôn đúng).
+
+### Định danh bằng MAC (bỏ DOOR_ID khỏi firmware)
+- Mọi report gửi `"mac": WiFi.macAddress()` ("AA:BB:CC:DD:EE:FF"). Không cần `door_id` nữa.
+- Chuyển tiếp: bản 1.1 đầu tiên trên board Canteen nên gửi CẢ `door_id` cũ (nếu còn trong NVS / define) lẫn `mac`
+  ⇒ server gắn MAC vào bản ghi `production_canteen` (giữ lịch sử). Board mới chỉ gửi `mac`: ERP tự thêm Door
+  Sensor TẮT tên `c6-ddeeff`, admin nhập Location + bật. Wi-Fi + token chung cho mọi board (secrets.h).
+- Response có `"door_id"` (tên Door Sensor hiện tại): in ra Serial cho dễ đối chiếu.
+
+### Hợp đồng bổ sung (chỉ THÊM)
+```
+→ {"mac":"AA:BB:CC:DD:EE:FF","state":"closed","event":"motion","pir_slot":1,"age_ms":0,...}
+← {"message":{"ok":true,"changed":false,"door_id":"production_canteen","alarm":true}}
+
+→ {"mac":...,"state":"closed","event":"heartbeat","pir":{"1":false,"3":true},...}     ("pir" BẮT BUỘC)
+← {"message":{"ok":true,"changed":false,"door_id":"production_canteen","alarm":true,
+              "pirs":[1,3],"pir_buzzer":true[,"ota":{...}]}}
+```
+- 🔴 `pir` BẮT BUỘC trong MỌI heartbeat (user 17/12), gồm mọi khe đang bật (theo `pirs` gần nhất): trạng thái
+  ĐÃ LỌC ở trên (true = chuyển động, false = yên) — KHÔNG kéo dài 30 s (30 s chỉ dùng cho buzzer).
+  Chưa nhận `pirs` lần nào / `pirs` rỗng ⇒ gửi `"pir":{}`.
+- 🔴 Khe chuyển chuyển động → yên (sau 10 s lọc): gửi 1 heartbeat ngay (không chờ chu kỳ 60 s). /door_control
+  đổi sang Idle khi server nhận "false" (trang tự làm mới 15 s).
+- `pirs` (boot + heartbeat): khe đang bật; `[]` = không đọc PIR nào. Đổi so với cấu hình đang chạy ⇒ cấu hình lại.
+- `pir_buzzer`: có kêu khi có chuyển động hay không (Door Settings).
+- Board kêu khi `alarm` = true VÀ (cửa mở HOẶC (`pir_buzzer` VÀ có chuyển động trong 30 s gần nhất)).
+  Đang kêu ⇒ heartbeat 10 s như với cửa mở. Mute trên /door_control trả `alarm` false cho cả hai.
+- Chuyển động trong giờ làm: server chỉ cập nhật "lần cuối", không báo; ngoài giờ: Telegram 1 tin / đợt.
+
 ## Bảo mật
 
 - Không in token ra Serial (fw 1.0.0 từng in).
