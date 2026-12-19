@@ -8,12 +8,13 @@
 
 // ---- pins (ESP32-C6-DevKitC-1, standard board pinout) -----------------------------------
 // Avoid GPIO 4/5/8/9/15 (strapping, GPIO8 = on-board RGB LED), 12/13 (USB), 16/17 (UART0).
-// Reserved: 0/1 (Phase 2: battery/mains), 3/6/7/11 (spare).
-#define PIN_SENSOR 2     // magnetic contact to GND, internal pull-up
-#define PIN_LED_GREEN 18 // door closed
-#define PIN_LED_BLUE 19  // door open
-#define PIN_LED_RED 20   // problem with Wi-Fi / ERP (off = all good)
-#define PIN_BUZZER 10    // MH-FMD active buzzer (active LOW, VCC from 3.3V)
+// Reserved: 0/1 (Phase 2: battery/mains), 3/6/7 (spare).
+#define PIN_SENSOR 2      // magnetic contact to GND, internal pull-up
+#define PIN_LED_CLOSED 18 // green LED: door closed
+#define PIN_LED_OPEN 19   // red LED: door open (wire swapped from v1.0)
+#define PIN_LED_STATUS 20 // blue LED: status/errors (wire swapped from v1.0)
+#define PIN_LED_MOTION 11 // white LED: PIR motion (NEW in v1.2)
+#define PIN_BUZZER 10     // MH-FMD active buzzer (active LOW, VCC from 3.3V)
 
 // PIR Hikvision DS-PDP18-EG2 alarm contacts (NC dry contact, external 10kΩ pullup + 100nF)
 #define PIN_PIR_1 21 // PIR slot 1
@@ -31,7 +32,7 @@
 #define PIR_LEVEL_MOTION HIGH
 
 // ---- timing ------------------------------------------------------------------------------
-#define DEBOUNCE_MS 50UL                            // door contact must stay still this long
+#define DEBOUNCE_MS 500UL                           // door contact debounce (500 ms for spring-close bounce)
 #define RETRY_MS 5000UL                             // failed report -> retry
 #define REJECTED_RETRY_MS 60000UL                   // 401/403/417: no point retrying every 5 s
 #define HEARTBEAT_MS 60000UL                        // ERP marks the door offline after 5 min of silence
@@ -61,6 +62,9 @@
 
 // ---- LEDs --------------------------------------------------------------------------------
 #define LED_DUTY 102       // 0..255 -> ~40 %: readable, not glaring (external LEDs)
-#define ONBOARD_RGB_DIM 20 // on-board RGB LED brightness (0..255, low = not glaring)
+#define ONBOARD_RGB_DIM 20 // on-board WS2812 brightness (0..255, low = not glaring)
 #define LED_PWM_HZ 5000
 #define LED_PWM_BITS 8
+#define REPORT_FLASH_MS 150 // status LED flash duration per report send
+#define MOTION_BLINK_MS 250 // motion LED half-period (250 on / 250 off)
+#define OTA_STEP_MS 300     // OTA cycling animation step duration

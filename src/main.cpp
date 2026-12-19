@@ -1,7 +1,7 @@
-// ESP32-C6 door sensor fw 1.1 for TIQN ERP (/door_control).
+// ESP32-C6 door sensor fw 1.2 for TIQN ERP (/door_control).
 //
 // Reads one magnetic contact + up to 3 PIR sensors, posts state to ERP via HTTPS,
-// controls 3 LEDs + onboard RGB LED + buzzer. Identified by MAC address.
+// controls 4 LEDs + onboard RGB LED + buzzer. Identified by MAC address.
 //
 // Two tasks:
 //   loop()   : reads + debounces contact & PIRs, queues changes/motions, drives LEDs + buzzer.
@@ -15,7 +15,10 @@
 #include <WiFiClientSecure.h>
 #include <esp_ota_ops.h>
 #include <driver/gpio.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
+#include <math.h>
 
 #include "config.h"
 #include "root_ca.h"
@@ -44,12 +47,29 @@ static volatile uint32_t g_lastMotionMs = 0;    // millis() of last PIR motion (
 static volatile bool g_forceHeartbeat = false;  // PIR went quiet -> send heartbeat immediately
 static volatile uint8_t g_pirPendingMotion = 0; // bitmask: bit i = slot i+1 has pending motion event
 static volatile uint32_t g_pirLastSendMs = 0;   // millis() of last PIR-triggered send (5s throttle)
+static volatile uint32_t g_reportFlashMs = 0; // millis() when a report send starts (status LED flash)
+static volatile uint32_t g_wifiDrops = 0;     // WiFi connected→lost transitions since boot
+static const char *g_resetReason = "other";    // set once in setup()
 static bool g_bootOpen = false;
 static uint32_t g_bootAtMs = 0;
 
 // PIR slots enabled by server (indexes 0-2 for slots 1-3)
 static const uint8_t PIR_PINS[PIR_SLOT_COUNT] = {PIN_PIR_1, PIN_PIR_2, PIN_PIR_3};
 static volatile bool g_pirSlotEnabled[PIR_SLOT_COUNT] = {false, false, false};
+static bool g_pirState[PIR_SLOT_COUNT] = {};  // debounced PIR state (used by LEDs + buzzer)
+
+static void initResetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  g_resetReason = "power_on"; break;
+    case ESP_RST_BROWNOUT: g_resetReason = "brownout"; break;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:     g_resetReason = "watchdog"; break;
+    case ESP_RST_PANIC:   g_resetReason = "panic"; break;
+    case ESP_RST_SW:      g_resetReason = "software"; break;
+    default:              g_resetReason = "other"; break;
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // event queue (door changes only; PIR uses a separate non-queued path)
@@ -95,55 +115,127 @@ static void queuePopIf(uint32_t seq) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// LEDs
+// LEDs (4 external via LEDC + on-board WS2812 RGB on GPIO8)
+//
+// PIN_LED_CLOSED (18, green)  = door closed
+// PIN_LED_OPEN   (19, red)    = door open
+// PIN_LED_STATUS (20, blue)   = link status / report flash
+// PIN_LED_MOTION (11, white)  = PIR motion blink
+//
+// All driven from ledsUpdate(), called every 5 ms from loop().
+// No delay() — patterns computed from millis().
 // ---------------------------------------------------------------------------------------------
 
 static void ledSet(uint8_t pin, bool on) { ledcWrite(pin, on ? LED_DUTY : 0); }
 
+// Only write WS2812 when colour actually changes (spec requirement)
+static uint32_t g_lastRgbPacked = 0xFFFFFFFF; // force first write
+static void rgbSet(uint8_t r, uint8_t g, uint8_t b) {
+#ifdef RGB_BUILTIN
+  uint32_t packed = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+  if (packed != g_lastRgbPacked) {
+    rgbLedWrite(RGB_BUILTIN, r, g, b);
+    g_lastRgbPacked = packed;
+  }
+#endif
+}
+
 static void ledsBegin() {
-  for (uint8_t pin : {PIN_LED_GREEN, PIN_LED_BLUE, PIN_LED_RED}) {
+  for (uint8_t pin : {PIN_LED_CLOSED, PIN_LED_OPEN, PIN_LED_STATUS, PIN_LED_MOTION}) {
     ledcAttach(pin, LED_PWM_HZ, LED_PWM_BITS);
     ledSet(pin, false);
   }
-#ifdef RGB_BUILTIN
-  rgbLedWrite(RGB_BUILTIN, 0, ONBOARD_RGB_DIM, 0); delay(300);
-  rgbLedWrite(RGB_BUILTIN, 0, 0, ONBOARD_RGB_DIM); delay(300);
-  rgbLedWrite(RGB_BUILTIN, ONBOARD_RGB_DIM, 0, 0); delay(300);
-  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
-#endif
-  for (uint8_t pin : {PIN_LED_GREEN, PIN_LED_BLUE, PIN_LED_RED}) {
-    ledSet(pin, true);
+  // Lamp test: green → red → blue → white, 300 ms each, RGB mirrors
+  struct { uint8_t pin; uint8_t r, g, b; } seq[] = {
+    {PIN_LED_CLOSED, 0, ONBOARD_RGB_DIM, 0},                                   // green
+    {PIN_LED_OPEN,   ONBOARD_RGB_DIM, 0, 0},                                   // red
+    {PIN_LED_STATUS, 0, 0, ONBOARD_RGB_DIM},                                   // blue
+    {PIN_LED_MOTION, ONBOARD_RGB_DIM, ONBOARD_RGB_DIM, ONBOARD_RGB_DIM},       // white
+  };
+  for (auto &s : seq) {
+    ledSet(s.pin, true);
+    rgbSet(s.r, s.g, s.b);
     delay(300);
-    ledSet(pin, false);
+    ledSet(s.pin, false);
   }
+  rgbSet(0, 0, 0);
 }
 
-static bool redPattern(Link link, uint32_t now) {
+// Status LED pattern (blue LED on pin 20)
+static bool statusPattern(Link link, uint32_t now) {
   switch (link) {
     case LINK_OK: return false;
-    case LINK_STARTING: return true;
-    case LINK_NO_WIFI: return (now / 100) % 2 == 0;
-    case LINK_SERVER_ERROR: return (now / 500) % 2 == 0;
+    case LINK_STARTING: return true;                      // steady on
+    case LINK_NO_WIFI: return (now / 100) % 2 == 0;      // 5 Hz
+    case LINK_SERVER_ERROR: return (now / 500) % 2 == 0;  // 1 Hz
     case LINK_REJECTED: {
-      uint32_t t = now % 2600;
+      uint32_t t = now % 2600;                            // double blink, 2 s pause
       return t < 150 || (t >= 300 && t < 450);
     }
   }
   return false;
 }
 
+// Is any enabled PIR slot in debounced-motion state?
+static bool anyPirMotion() {
+  for (int i = 0; i < PIR_SLOT_COUNT; i++)
+    if (g_pirSlotEnabled[i] && g_pirState[i]) return true;
+  return false;
+}
+
 static void ledsUpdate() {
-  bool open = g_doorOpen;
-  bool red = redPattern(g_link, millis());
-  ledSet(PIN_LED_GREEN, !open);
-  ledSet(PIN_LED_BLUE, open);
-  ledSet(PIN_LED_RED, red);
-#ifdef RGB_BUILTIN
-  uint8_t r = red ? ONBOARD_RGB_DIM : 0;
-  uint8_t g = !open ? ONBOARD_RGB_DIM : 0;
-  uint8_t b = open ? ONBOARD_RGB_DIM : 0;
-  rgbLedWrite(RGB_BUILTIN, r, g, b);
-#endif
+  uint32_t now = millis();
+
+  // --- OTA: cycle closed(green) → open(red) → status(blue), 300 ms each, motion off ---
+  if (g_otaInProgress) {
+    uint32_t phase = (now / OTA_STEP_MS) % 3;
+    ledSet(PIN_LED_CLOSED, phase == 0);
+    ledSet(PIN_LED_OPEN,   phase == 1);
+    ledSet(PIN_LED_STATUS, phase == 2);
+    ledSet(PIN_LED_MOTION, false);
+    uint8_t r = 0, g = 0, b = 0;
+    if      (phase == 0) g = ONBOARD_RGB_DIM;  // green
+    else if (phase == 1) r = ONBOARD_RGB_DIM;  // red
+    else                 b = ONBOARD_RGB_DIM;  // blue
+    rgbSet(r, g, b);
+    return;
+  }
+
+  // --- Normal operation ---
+  bool doorOpen = g_doorOpen;
+
+  // Door LEDs: always reflect local sensor
+  ledSet(PIN_LED_CLOSED, !doorOpen);
+  ledSet(PIN_LED_OPEN,   doorOpen);
+
+  // Status LED: error pattern OR 150 ms flash per report send (when link OK)
+  bool statusOn;
+  Link link = g_link;
+  if (link != LINK_OK) {
+    statusOn = statusPattern(link, now);
+  } else {
+    uint32_t flashMs = g_reportFlashMs;
+    statusOn = (flashMs != 0 && now - flashMs < REPORT_FLASH_MS);
+  }
+  ledSet(PIN_LED_STATUS, statusOn);
+
+  // Motion LED: blink 250/250 when any enabled PIR slot has debounced motion
+  bool motionOn = anyPirMotion() && (now / MOTION_BLINK_MS) % 2 == 0;
+  ledSet(PIN_LED_MOTION, motionOn);
+
+  // RGB: priority: status blink > motion blink > door colour
+  // When status/motion is in "off" phase, fall through to door colour
+  uint8_t r = 0, g = 0, b = 0;
+  if (statusOn) {
+    b = ONBOARD_RGB_DIM;  // blue
+  } else if (motionOn) {
+    r = ONBOARD_RGB_DIM; g = ONBOARD_RGB_DIM; b = ONBOARD_RGB_DIM;  // white
+  } else if (doorOpen) {
+    r = ONBOARD_RGB_DIM;  // red
+  } else {
+    g = ONBOARD_RGB_DIM;  // green
+  }
+  rgbSet(r, g, b);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -241,7 +333,7 @@ static void sensorPoll() {
 
 static bool g_pirLastRaw[PIR_SLOT_COUNT] = {};
 static uint32_t g_pirRawSinceMs[PIR_SLOT_COUNT] = {};
-static bool g_pirState[PIR_SLOT_COUNT] = {};  // debounced state (asymmetric)
+// g_pirState[] declared in shared state section (needed by ledsUpdate before this section)
 
 static void pirBegin() {
   for (int i = 0; i < PIR_SLOT_COUNT; i++) {
@@ -445,18 +537,12 @@ static bool otaDownloadAndFlash(const OtaInfo &ota) {
 
 static void performHttpOta(const OtaInfo &ota) {
   Serial.printf("[ota] updating to %s from %s\n", ota.version.c_str(), ota.url.c_str());
-  g_otaInProgress = true;
+  g_otaInProgress = true;  // ledsUpdate() in loop() will show OTA cycling animation
 
   g_http.end();
   g_tls.stop();
   vTaskDelay(pdMS_TO_TICKS(500));
 
-#ifdef RGB_BUILTIN
-  rgbLedWrite(RGB_BUILTIN, ONBOARD_RGB_DIM, 0, ONBOARD_RGB_DIM);
-#endif
-  ledSet(PIN_LED_GREEN, false);
-  ledSet(PIN_LED_BLUE, false);
-  ledSet(PIN_LED_RED, false);
   buzzerOff();
 
   {
@@ -609,12 +695,17 @@ static void parseServerResponse(const String &reply) {
 
 enum Result : uint8_t { SENT_OK, SENT_DISABLED, AUTH_FAILED, BAD_DATA, SEND_FAILED };
 
-// Build and send a report. pirSlot=0 for door events, 1-3 for PIR motion.
-static Result postReport(bool open, const char *event, uint32_t ageMs,
+// Build and send a report. atMs = millis() timestamp of the event (age computed at send time).
+// pirSlot=0 for door events, 1-3 for PIR motion.
+static Result postReport(bool open, const char *event, uint32_t atMs,
                           uint8_t pirSlot, String *replyOut) {
-  char body[512];
+  char body[640];
   int n;
-  uint32_t now = millis();
+  bool isBoot = strcmp(event, "boot") == 0;
+  bool isHeartbeat = strcmp(event, "heartbeat") == 0;
+
+  // Compute age_ms as late as possible (after TLS reuse / connection setup)
+  uint32_t ageMs = millis() - atMs;
 
   // Base fields: mac (always), door_id (transition period if defined)
   n = snprintf(body, sizeof(body),
@@ -638,7 +729,7 @@ static Result postReport(bool open, const char *event, uint32_t ageMs,
 
   // Heartbeat: always include "pir":{} — true = pin active right now (after debounce)
   // The 30s linger is only for the buzzer, not for the status sent to server.
-  if (strcmp(event, "heartbeat") == 0) {
+  if (isHeartbeat) {
     n += snprintf(body + n, sizeof(body) - n, ",\"pir\":{");
     bool first = true;
     for (int i = 0; i < PIR_SLOT_COUNT; i++) {
@@ -650,7 +741,39 @@ static Result postReport(bool open, const char *event, uint32_t ageMs,
     n += snprintf(body + n, sizeof(body) - n, "}");
   }
 
-  snprintf(body + n, sizeof(body) - n, "}");
+  // Health: boot + heartbeat only
+  if (isBoot || isHeartbeat) {
+    n += snprintf(body + n, sizeof(body) - n, ",\"health\":{");
+    bool hFirst = true;
+    float temp = temperatureRead();
+    if (!isnan(temp)) {
+      n += snprintf(body + n, sizeof(body) - n, "\"temp_c\":%.1f", temp);
+      hFirst = false;
+    }
+    uint32_t uptimeSec = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+    n += snprintf(body + n, sizeof(body) - n,
+                  "%s\"heap_free\":%lu,\"heap_min\":%lu,\"uptime_s\":%lu,"
+                  "\"reset\":\"%s\",\"wifi_drops\":%lu}",
+                  hFirst ? "" : ",",
+                  (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getMinFreeHeap(),
+                  (unsigned long)uptimeSec,
+                  g_resetReason,
+                  (unsigned long)g_wifiDrops);
+  }
+
+  n += snprintf(body + n, sizeof(body) - n, "}");
+
+  if (n >= (int)sizeof(body)) {
+    Serial.printf("[http] WARN body truncated: %d >= %d\n", n, (int)sizeof(body));
+  }
+
+  // Print first heartbeat body to Serial for verification
+  static bool firstHbPrinted = false;
+  if (isHeartbeat && !firstHbPrinted) {
+    Serial.printf("[http] body: %s\n", body);
+    firstHbPrinted = true;
+  }
 
   if (!g_http.begin(g_tls, REPORT_URL)) {
     Serial.println("[http] begin failed");
@@ -711,7 +834,6 @@ static void netTask(void *) {
   uint32_t lastOkMs = millis();
   uint32_t lastSentMs = 0;
   uint32_t nextTryMs = 0;
-  uint32_t lastHeapLogMs = 0;
 
   for (;;) {
     esp_task_wdt_reset();
@@ -734,6 +856,7 @@ static void netTask(void *) {
       if (!wifiDownSince) {
         Serial.println("[wifi] lost");
         wifiDownSince = now ? now : 1;
+        g_wifiDrops = g_wifiDrops + 1;
       }
       if (now - wifiDownSince > WIFI_RESTART_MS) {
         Serial.println("[wifi] still down -> restart Wi-Fi");
@@ -765,19 +888,19 @@ static void netTask(void *) {
     bool isDoorChange = false;
     const char *event = nullptr;
     bool open = false;
-    uint32_t age = 0;
+    uint32_t atMs = now;  // event timestamp (age computed inside postReport)
     uint8_t pirSlot = 0;
     bool isPirSend = false;
 
     if (!bootSent) {
       event = "boot";
       open = g_bootOpen;
-      age = now - g_bootAtMs;
+      atMs = g_bootAtMs;
     } else if (queuePeek(c)) {
       isDoorChange = true;
       event = "change";
       open = c.open;
-      age = now - c.atMs;
+      atMs = c.atMs;
     } else if (g_pirPendingMotion && (now - g_pirLastSendMs >= PIR_MIN_SEND_MS)) {
       // PIR motion event (not queued, just latest pending slot)
       for (int i = 0; i < PIR_SLOT_COUNT; i++) {
@@ -807,7 +930,8 @@ static void netTask(void *) {
     bool isHeartbeat = strcmp(event, "heartbeat") == 0;
     bool isBoot = strcmp(event, "boot") == 0;
     String replyBody;
-    Result r = postReport(open, event, age, pirSlot, &replyBody);
+    g_reportFlashMs = millis();  // trigger 150 ms status LED flash
+    Result r = postReport(open, event, atMs, pirSlot, &replyBody);
     now = millis();
 
     if (r == SENT_OK || r == SENT_DISABLED || r == BAD_DATA) {
@@ -849,14 +973,6 @@ static void netTask(void *) {
     if (r == SENT_OK && replyBody.length() > 0) {
       parseServerResponse(replyBody);
 
-      // Heap monitoring (~10 min)
-      if (now - lastHeapLogMs >= 600000UL) {
-        Serial.printf("[sys] heap free=%lu min=%lu\n",
-                      (unsigned long)ESP.getFreeHeap(),
-                      (unsigned long)ESP.getMinFreeHeap());
-        lastHeapLogMs = now;
-      }
-
       // OTA: only in heartbeat response
       if (isHeartbeat) {
         OtaInfo ota;
@@ -880,7 +996,8 @@ void setup() {
   g_mac = WiFi.macAddress();
   WiFi.mode(WIFI_OFF);
 
-  Serial.printf("\n[sys] door sensor fw %s, MAC %s\n", FW_VERSION, g_mac.c_str());
+  initResetReason();
+  Serial.printf("\n[sys] door sensor fw %s, MAC %s, reset=%s\n", FW_VERSION, g_mac.c_str(), g_resetReason);
 #ifdef DOOR_ID
   Serial.printf("[sys] door_id (transition): %s\n", DOOR_ID);
 #endif
@@ -900,14 +1017,12 @@ void setup() {
 }
 
 void loop() {
+  esp_task_wdt_reset();
+  sensorPoll();
+  ledsUpdate();  // always: handles OTA cycling animation too
   if (!g_otaInProgress) {
-    esp_task_wdt_reset();
-    sensorPoll();
     pirPoll();
-    ledsUpdate();
     buzzerUpdate();
-  } else {
-    sensorPoll();
   }
   delay(5);
 }

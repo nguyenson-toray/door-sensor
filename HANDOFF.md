@@ -41,17 +41,58 @@ Content-Type: application/json
 - Nguồn: UPS mini. Adapter 5 V cấp thẳng cho board, pin 18650 chỉ dự phòng ⇒ không cần deep sleep.
 - Wi-Fi: SSID/password ghi cứng trong `include/secrets.h` (không commit). C6 chỉ dùng 2,4 GHz.
 
-## Ý nghĩa LED (user đã duyệt)
+## Ý nghĩa LED (user đổi màu 18/12/2026: hoán đổi đỏ ↔ xanh dương)
 
-Xanh lá sáng liền = cửa đóng · xanh dương sáng liền = cửa mở (luôn đọc từ cảm biến tại chỗ, kể cả khi mất mạng).
-Đèn đỏ:
+**Xanh lá** sáng liền = cửa đóng · **đỏ** sáng liền = cửa mở (luôn đọc từ cảm biến tại chỗ, kể cả khi mất mạng).
+Đèn **xanh dương** (trạng thái board):
 - tắt = ERP đã nhận báo cáo, mọi thứ ổn
 - nháy nhanh = mất Wi-Fi
 - nháy chậm = có Wi-Fi nhưng ERP không trả lời
 - nháy đôi = ERP từ chối (sai token, hoặc sensor chưa được bật trên ERP)
 - sáng liền = đang khởi động
 
-Khi bật nguồn, 3 đèn sáng lần lượt 1 vòng.
+Khi bật nguồn, 3 đèn sáng lần lượt 1 vòng: xanh lá → đỏ → xanh dương.
+
+🔴 Chỉ đổi ĐẤU DÂY, không đổi logic firmware: GPIO19 vẫn = "cửa mở" (nay gắn LED đỏ), GPIO20 vẫn = "trạng thái" (nay gắn
+LED xanh dương). Không hoán đổi số chân trong code, nếu không hai lần đổi triệt tiêu nhau. Hằng số đang đặt tên theo màu
+(`PIN_LED_BLUE` = 19, `PIN_LED_RED` = 20) nên đổi sang tên theo chức năng ở lần build sau: `PIN_LED_OPEN` = 19,
+`PIN_LED_STATUS` = 20, `PIN_LED_CLOSED` = 18 (chỉ đổi tên + comment, hành vi giữ nguyên).
+
+## Đèn báo bản 2 (user 19/12/2026) — SPEC cho firmware 1.2.0, chưa build
+
+Không đổi gì ở server / hợp đồng API. Thay phần "Ý nghĩa LED" ở trên khi 1.2.0 chạy.
+
+| Đèn rời | Kiểu | Khi nào |
+|---|---|---|
+| Xanh lá GPIO18 / đỏ GPIO19 | sáng liền | cửa đóng / cửa mở (như cũ) |
+| Xanh dương GPIO20 | như cũ | sáng liền = khởi động · nháy nhanh = mất Wi-Fi · nháy chậm = ERP không trả lời · nháy đôi = ERP từ chối |
+| Xanh dương GPIO20 | chớp 1 lần 150 ms | MỚI: mỗi lần bắt đầu gửi 1 report (boot / change / motion / heartbeat), chỉ khi kết nối đang tốt |
+| Trắng GPIO11 | nháy 2 lần/giây (250 ms sáng, 250 ms tắt) | MỚI: ít nhất 1 khe PIR đang bật có chuyển động, theo trạng thái ĐÃ LỌC ⇒ tắt sau khi yên 10 s; cả trong lẫn ngoài giờ làm |
+| Xanh lá → đỏ → xanh dương | mỗi đèn 300 ms, lặp liên tục, trắng tắt | MỚI: đang tải/ghi OTA, tới khi board khởi động lại; lỗi ⇒ về hiển thị thường ngay |
+| Xanh lá → đỏ → xanh dương → trắng | mỗi đèn 300 ms, 1 vòng | vừa bật nguồn / khởi động lại (thử đèn) |
+
+**LED RGB trên board** = cùng màu, cùng nhịp với đèn rời. Chỉ hiện được 1 màu một lúc nên ưu tiên: thử đèn / OTA (đúng màu
+đang chạy) > xanh dương đang sáng > trắng đang sáng > màu cửa (xanh lá / đỏ). Xanh dương hay trắng ở nhịp tắt thì hiện màu cửa.
+
+## Lọc rung cửa (user 19/12/2026) — cùng bản firmware 1.2.0
+
+Cửa Canteen có tay đẩy tự đóng: một lượt thường mở 1,5–6 giây, có thể dội ngắn khi khép.
+- `DEBOUNCE_MS` cảm biến cửa 50 → **500** (cả mở lẫn đóng). Giờ sự kiện vẫn lấy lúc BẮT ĐẦU đổi trạng thái.
+- `age_ms` tính sát lúc gửi body (sau khi đã kết nối/TLS) và tính lại ở mỗi lần gửi lại: log 19/12 có sự kiện lệch giờ, sai thứ tự.
+- Hàng đợi đầy: không được bỏ trạng thái mới nhất.
+
+## Board health (user 19/12/2026) — firmware 1.2.0, server đã nhận
+
+Thêm vào **boot** và **heartbeat** (không thêm vào change / motion, không gửi thêm lượt nào):
+```
+"health":{"temp_c":47.5,"heap_free":182340,"heap_min":151200,"uptime_s":86400,"reset":"power_on","wifi_drops":3}
+```
+- `temp_c` nhiệt độ chip (`temperatureRead()`) · `heap_free` = `ESP.getFreeHeap()`, `heap_min` = `ESP.getMinFreeHeap()` (byte).
+- `uptime_s` = `esp_timer_get_time()/1000000` (không dùng `millis()`: tràn sau 49 ngày).
+- `reset` từ `esp_reset_reason()`, đọc 1 lần lúc boot: `power_on` · `brownout` · `watchdog` (INT/TASK/WDT) · `panic` ·
+  `software` (gồm OTA) · `other`.
+- `wifi_drops`: số lần mất Wi-Fi từ lúc boot (chỉ đếm chuyển đang kết nối → mất, không đếm từng lần thử lại).
+- Không đọc được số nào thì bỏ key đó (không gửi NaN: JSON hỏng). Nới bộ đệm body JSON, kiểm không bị cắt. Không gửi % CPU.
 
 ## OTA qua HTTP (server làm xong 16/12/2026, khác spec đề xuất ở 2 điểm)
 
@@ -105,19 +146,21 @@ không giới hạn tần suất, `last_seen` và `ota` vẫn như thường. Se
 - Người dùng tắt được buzzer của 1 board / tất cả từ `/door_control` (30 phút … tới đầu giờ làm; chỉ ngoài giờ làm và khi
   Door Settings bật Allow Muting Buzzers): server trả `alarm: false` trong thời gian đó. Board không cần làm gì thêm.
 
-## Firmware 1.1: 1 firmware cho mọi board — MAC + bảng chân chuẩn + PIR (server làm xong 17/12/2026)
+## Firmware 1.0.0 (bản phát hành đầu tiên, đánh số lại 17/12/2026): 1 firmware cho mọi board — MAC + bảng chân chuẩn + PIR (server làm xong 17/12/2026)
 
 ### Bảng chân CHUẨN (mọi board giống nhau; ERP không cấu hình chân, chỉ bật/tắt khe PIR)
 
 | GPIO | Chức năng | Ghi chú |
 |---|---|---|
 | 2 | Cảm biến từ cửa | như hiện tại, `INPUT_PULLUP` |
-| 18 / 19 / 20 | LED xanh lá / xanh dương / đỏ | như hiện tại, qua transistor 5 V |
+| 18 / 19 / 20 | LED xanh lá (đóng) / **đỏ** (mở) / **xanh dương** (trạng thái) | màu đổi 18/12/2026, chức năng chân giữ nguyên; qua transistor 5 V |
 | 10 | Buzzer MH-FMD | xem dưới |
 | 21 / 22 / 23 | PIR khe 1 / 2 / 3 (ngõ ALARM) | xem dưới |
 | 0 / 1 | Để dành GĐ2: áp pin 18650 (ADC, cầu chia) / mất điện lưới | không dùng lúc này |
-| 3 / 6 / 7 / 11 | Để dành (cửa thứ 2, cảm biến khác) | không dùng lúc này |
-| 4 5 8 9 15 · 12 13 · 16 17 | KHÔNG dùng | strapping / LED RGB / BOOT · USB · UART0 |
+| 11 | LED **trắng** (chuyển động PIR) | từ firmware 1.2.0, mức cao = sáng |
+| 8 | LED RGB có sẵn trên board (WS2812) | từ firmware 1.2.0: cùng màu với đèn rời; chân strapping, chỉ ghi sau khi đã boot, không nối gì thêm |
+| 3 / 6 / 7 | Để dành (cửa thứ 2, cảm biến khác) | không dùng lúc này |
+| 4 5 9 15 · 12 13 · 16 17 | KHÔNG dùng | strapping / BOOT · USB · UART0 |
 
 Server giữ cùng bảng (`sensor.BOARD_PINS`, `sensor.PIR_GPIO`). Đổi bảng = sửa cả hai.
 
@@ -150,7 +193,7 @@ USB-C "ESP32C6" = USB gốc GPIO12/13. Chỉ 1 chân 3V3. Flash N4 (4 MB) hay N8
 
 ### Định danh bằng MAC (bỏ DOOR_ID khỏi firmware)
 - Mọi report gửi `"mac": WiFi.macAddress()` ("AA:BB:CC:DD:EE:FF"). Không cần `door_id` nữa.
-- Chuyển tiếp: bản 1.1 đầu tiên trên board Canteen nên gửi CẢ `door_id` cũ (nếu còn trong NVS / define) lẫn `mac`
+- Chuyển tiếp: bản MAC đầu tiên trên board Canteen nên gửi CẢ `door_id` cũ (nếu còn trong NVS / define) lẫn `mac`
   ⇒ server gắn MAC vào bản ghi `production_canteen` (giữ lịch sử). Board mới chỉ gửi `mac`: ERP tự thêm Door
   Sensor TẮT tên `c6-ddeeff`, admin nhập Location + bật. Wi-Fi + token chung cho mọi board (secrets.h).
 - Response có `"door_id"` (tên Door Sensor hiện tại): in ra Serial cho dễ đối chiếu.
